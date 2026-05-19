@@ -1,0 +1,38 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+*.egg-info/
+dist/
+build/
+eggs/
+*.egg
+.eggs/
+
+# Virtual environments
+venv/
+env/
+.env
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# Output files
+*.txt
+!requirements.txt
+!wordlists/*.txt
+*.json
+!package.json
+*.csv
+*.html
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Config
+.subcollector/
