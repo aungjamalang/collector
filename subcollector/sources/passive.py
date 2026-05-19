@@ -57,6 +57,16 @@ class PassiveCollector:
             self._run_source("Omnisint/Crobat", self._omnisint),
             self._run_source("URLScan.io", self._urlscan),
             self._run_source("DNSDumpster", self._dnsdumpster),
+            # New free sources
+            self._run_source("CommonCrawl", self._commoncrawl),
+            self._run_source("Google Dorking", self._google_dorking),
+            self._run_source("Bing Search", self._bing_search),
+            self._run_source("DuckDuckGo", self._duckduckgo),
+            self._run_source("ASN/BGP Discovery", self._asn_bgp_discovery),
+            self._run_source("DNSRepo", self._dnsrepo),
+            self._run_source("Digitorus", self._digitorus),
+            self._run_source("Riddler", self._riddler),
+            self._run_source("Archive.org", self._archive_org),
         ]
 
         # Add API-key sources if configured
@@ -78,6 +88,10 @@ class PassiveCollector:
             tasks.append(self._run_source("Netlas", self._netlas))
         if self.config.bevigil_api_key:
             tasks.append(self._run_source("BeVigil", self._bevigil))
+        if self.config.zoomeye_api_key:
+            tasks.append(self._run_source("ZoomEye", self._zoomeye))
+        if self.config.hunter_api_key:
+            tasks.append(self._run_source("Hunter.io", self._hunter))
 
         await asyncio.gather(*tasks, return_exceptions=True)
 
@@ -452,4 +466,224 @@ class PassiveCollector:
                 data = await resp.json()
                 for sub in data.get("subdomains", []):
                     subdomains.add(sub)
+        return subdomains
+
+
+    # ========================
+    # NEW FREE SOURCES
+    # ========================
+
+    async def _commoncrawl(self) -> Set[str]:
+        """CommonCrawl - Web crawl index with billions of URLs."""
+        subdomains = set()
+        # Query CommonCrawl index
+        index_url = "https://index.commoncrawl.org/CC-MAIN-2024-10-index"
+        params = {"url": f"*.{self.domain}", "output": "json", "limit": 5000}
+        try:
+            async with self.session.get(index_url, params=params) as resp:
+                if resp.status == 200:
+                    text = await resp.text()
+                    for line in text.splitlines():
+                        try:
+                            record = json.loads(line)
+                            url_val = record.get("url", "")
+                            from urllib.parse import urlparse
+                            parsed = urlparse(url_val)
+                            if parsed.hostname:
+                                subdomains.add(parsed.hostname)
+                        except (json.JSONDecodeError, ValueError):
+                            continue
+        except Exception:
+            pass
+        return subdomains
+
+    async def _google_dorking(self) -> Set[str]:
+        """Google search dorking for subdomains via scraping."""
+        subdomains = set()
+        queries = [
+            f"site:*.{self.domain}",
+            f"site:{self.domain} -www",
+        ]
+        for query in queries:
+            try:
+                url = f"https://www.google.com/search?q={quote(query)}&num=100"
+                headers = {
+                    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"
+                }
+                async with self.session.get(url, headers=headers) as resp:
+                    if resp.status == 200:
+                        text = await resp.text()
+                        pattern = r'([a-zA-Z0-9\-]+\.' + re.escape(self.domain) + r')'
+                        matches = re.findall(pattern, text)
+                        subdomains.update(matches)
+                await asyncio.sleep(2)  # Rate limiting
+            except Exception:
+                continue
+        return subdomains
+
+    async def _bing_search(self) -> Set[str]:
+        """Bing search for subdomains."""
+        subdomains = set()
+        try:
+            for page in range(0, 3):
+                url = f"https://www.bing.com/search?q=site%3A{self.domain}&first={page * 10}"
+                headers = {
+                    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"
+                }
+                async with self.session.get(url, headers=headers) as resp:
+                    if resp.status == 200:
+                        text = await resp.text()
+                        pattern = r'([a-zA-Z0-9\-]+\.' + re.escape(self.domain) + r')'
+                        matches = re.findall(pattern, text)
+                        subdomains.update(matches)
+                await asyncio.sleep(1)
+        except Exception:
+            pass
+        return subdomains
+
+    async def _duckduckgo(self) -> Set[str]:
+        """DuckDuckGo search for subdomains."""
+        subdomains = set()
+        try:
+            url = f"https://html.duckduckgo.com/html/?q=site%3A{self.domain}"
+            headers = {
+                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"
+            }
+            async with self.session.get(url, headers=headers) as resp:
+                if resp.status == 200:
+                    text = await resp.text()
+                    pattern = r'([a-zA-Z0-9\-]+\.' + re.escape(self.domain) + r')'
+                    matches = re.findall(pattern, text)
+                    subdomains.update(matches)
+        except Exception:
+            pass
+        return subdomains
+
+    async def _asn_bgp_discovery(self) -> Set[str]:
+        """ASN/BGP discovery - find subdomains via IP range reverse DNS."""
+        subdomains = set()
+        try:
+            # First, get the organization's ASN from bgp.he.net or similar
+            url = f"https://api.hackertarget.com/aslookup/?q={self.domain}"
+            async with self.session.get(url) as resp:
+                if resp.status == 200:
+                    text = await resp.text()
+                    # Extract IPs and do reverse DNS
+                    ip_pattern = r'\d+\.\d+\.\d+\.\d+'
+                    ips = re.findall(ip_pattern, text)
+                    for ip in ips[:10]:  # Limit to prevent abuse
+                        rev_url = f"https://api.hackertarget.com/reversedns/?q={ip}"
+                        async with self.session.get(rev_url) as rev_resp:
+                            if rev_resp.status == 200:
+                                rev_text = await rev_resp.text()
+                                for line in rev_text.splitlines():
+                                    if self.domain in line:
+                                        parts = line.split()
+                                        for part in parts:
+                                            if part.endswith(self.domain) or f".{self.domain}" in part:
+                                                subdomains.add(part.rstrip("."))
+        except Exception:
+            pass
+        return subdomains
+
+    async def _dnsrepo(self) -> Set[str]:
+        """DNSRepo - DNS repository for subdomain lookup."""
+        subdomains = set()
+        try:
+            url = f"https://dnsrepo.noc.org/?domain={self.domain}"
+            async with self.session.get(url) as resp:
+                if resp.status == 200:
+                    text = await resp.text()
+                    pattern = r'([a-zA-Z0-9\-]+\.' + re.escape(self.domain) + r')'
+                    matches = re.findall(pattern, text)
+                    subdomains.update(matches)
+        except Exception:
+            pass
+        return subdomains
+
+    async def _digitorus(self) -> Set[str]:
+        """Digitorus/Synapsint - subdomain enumeration."""
+        subdomains = set()
+        try:
+            url = f"https://synapsint.com/report.php"
+            data = {"name": self.domain, "btn": "Search"}
+            async with self.session.post(url, data=data) as resp:
+                if resp.status == 200:
+                    text = await resp.text()
+                    pattern = r'([a-zA-Z0-9\-]+\.' + re.escape(self.domain) + r')'
+                    matches = re.findall(pattern, text)
+                    subdomains.update(matches)
+        except Exception:
+            pass
+        return subdomains
+
+    async def _riddler(self) -> Set[str]:
+        """Riddler.io - subdomain search."""
+        subdomains = set()
+        try:
+            url = f"https://riddler.io/search/exportcsv?q=pld:{self.domain}"
+            async with self.session.get(url) as resp:
+                if resp.status == 200:
+                    text = await resp.text()
+                    pattern = r'([a-zA-Z0-9\-]+\.' + re.escape(self.domain) + r')'
+                    matches = re.findall(pattern, text)
+                    subdomains.update(matches)
+        except Exception:
+            pass
+        return subdomains
+
+    async def _archive_org(self) -> Set[str]:
+        """Archive.org additional search - domain listing."""
+        subdomains = set()
+        try:
+            url = f"https://web.archive.org/cdx/search/cdx?url=*.{self.domain}&output=text&fl=original&collapse=urlkey&limit=5000"
+            async with self.session.get(url) as resp:
+                if resp.status == 200:
+                    text = await resp.text()
+                    from urllib.parse import urlparse
+                    for line in text.splitlines():
+                        try:
+                            parsed = urlparse(line.strip())
+                            if parsed.hostname and self.domain in parsed.hostname:
+                                subdomains.add(parsed.hostname)
+                        except Exception:
+                            continue
+        except Exception:
+            pass
+        return subdomains
+
+    async def _zoomeye(self) -> Set[str]:
+        """ZoomEye - cyberspace search engine."""
+        subdomains = set()
+        try:
+            url = f"https://api.zoomeye.org/domain/search?q={self.domain}&type=1&page=1"
+            headers = {"API-KEY": self.config.zoomeye_api_key}
+            async with self.session.get(url, headers=headers) as resp:
+                if resp.status == 200:
+                    data = await resp.json()
+                    for item in data.get("list", []):
+                        name = item.get("name", "")
+                        if name:
+                            subdomains.add(name)
+        except Exception:
+            pass
+        return subdomains
+
+    async def _hunter(self) -> Set[str]:
+        """Hunter.io - email and domain intelligence."""
+        subdomains = set()
+        try:
+            url = f"https://api.hunter.io/v2/domain-search?domain={self.domain}&api_key={self.config.hunter_api_key}"
+            async with self.session.get(url) as resp:
+                if resp.status == 200:
+                    data = await resp.json()
+                    # Extract subdomains from email patterns
+                    for email in data.get("data", {}).get("emails", []):
+                        sources = email.get("sources", [])
+                        for source in sources:
+                            domain_val = source.get("domain", "")
+                            if domain_val and self.domain in domain_val:
+                                subdomains.add(domain_val)
+        except Exception:
+            pass
         return subdomains

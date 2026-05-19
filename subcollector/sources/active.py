@@ -317,3 +317,311 @@ class ActiveCollector:
             pass
 
         raise dns.resolver.NXDOMAIN()
+
+
+    # ========================
+    # NEW ACTIVE TECHNIQUES
+    # ========================
+
+    async def nsec_walk(self) -> Set[str]:
+        """
+        DNSSEC NSEC Walking - enumerate zone via NSEC records.
+        Works on DNSSEC-signed zones that use NSEC (not NSEC3).
+        """
+        subdomains = set()
+        try:
+            loop = asyncio.get_event_loop()
+            current_name = self.domain
+
+            for _ in range(500):  # Max iterations to prevent infinite loops
+                try:
+                    result = await loop.run_in_executor(
+                        None, self._query_nsec, current_name
+                    )
+                    if result is None:
+                        break
+
+                    next_name = result
+                    # Check if we've looped back to the start
+                    if next_name == self.domain or next_name in subdomains:
+                        break
+
+                    if next_name.endswith(f".{self.domain}"):
+                        subdomains.add(next_name)
+                    current_name = next_name
+                except Exception:
+                    break
+        except Exception:
+            pass
+        return subdomains
+
+    def _query_nsec(self, name: str) -> Optional[str]:
+        """Query NSEC record for the next domain name in zone."""
+        import dns.message
+        import dns.query as dns_query
+        import dns.rdatatype
+
+        try:
+            # Create a query for a non-existent record type to trigger NSEC
+            request = dns.message.make_query(name, dns.rdatatype.NSEC)
+            request.flags |= dns.flags.AD  # Request authenticated data
+
+            # Send to first resolver
+            response = dns_query.udp(
+                request, self.config.dns_resolvers[0], timeout=5
+            )
+
+            # Look for NSEC records in authority section
+            for rrset in response.authority:
+                if rrset.rdtype == dns.rdatatype.NSEC:
+                    for rdata in rrset:
+                        next_name = str(rdata.next).rstrip(".")
+                        return next_name
+        except Exception:
+            pass
+        return None
+
+    async def vhost_fuzzing(
+        self,
+        target_ip: Optional[str] = None,
+        wordlist: Optional[List[str]] = None,
+        concurrency: Optional[int] = None,
+    ) -> Set[str]:
+        """
+        Virtual Host (vHost) fuzzing - discover subdomains behind shared IPs.
+        Sends HTTP requests with different Host headers to detect valid vhosts.
+        """
+        import aiohttp
+
+        if concurrency is None:
+            concurrency = min(self.config.brute_force_threads, 50)
+
+        # Get target IP if not provided
+        if not target_ip:
+            try:
+                loop = asyncio.get_event_loop()
+                answers = await loop.run_in_executor(
+                    None, lambda: self.resolver.resolve(self.domain, "A")
+                )
+                target_ip = str(list(answers)[0])
+            except Exception:
+                return set()
+
+        # Use wordlist or default
+        if not wordlist:
+            wordlist = COMMON_SUBDOMAINS[:200]  # Use top 200
+
+        subdomains = set()
+        semaphore = asyncio.Semaphore(concurrency)
+
+        # First, get the default response length for comparison
+        default_length = 0
+        try:
+            timeout = aiohttp.ClientTimeout(total=5)
+            async with aiohttp.ClientSession(timeout=timeout) as session:
+                url = f"http://{target_ip}"
+                headers = {"Host": f"nonexistent-{random.randint(10000,99999)}.{self.domain}"}
+                async with session.get(url, headers=headers, ssl=False) as resp:
+                    body = await resp.text()
+                    default_length = len(body)
+        except Exception:
+            pass
+
+        async def check_vhost(word: str):
+            async with semaphore:
+                hostname = f"{word}.{self.domain}"
+                try:
+                    timeout = aiohttp.ClientTimeout(total=5)
+                    async with aiohttp.ClientSession(timeout=timeout) as session:
+                        url = f"http://{target_ip}"
+                        headers = {"Host": hostname}
+                        async with session.get(url, headers=headers, ssl=False) as resp:
+                            body = await resp.text()
+                            # If response differs from default, it's likely a valid vhost
+                            if len(body) != default_length and resp.status != 404:
+                                subdomains.add(hostname)
+                except Exception:
+                    pass
+
+        tasks = [check_vhost(word) for word in wordlist]
+        await asyncio.gather(*tasks, return_exceptions=True)
+        return subdomains
+
+    async def js_scraping(self, known_subdomains: Set[str], concurrency: Optional[int] = None) -> Set[str]:
+        """
+        JavaScript/Source Code Scraping - spider target's web pages and JS files
+        to extract subdomain references from source code.
+        """
+        import aiohttp
+
+        if concurrency is None:
+            concurrency = 20
+
+        subdomains = set()
+        visited_urls = set()
+        js_urls = set()
+        semaphore = asyncio.Semaphore(concurrency)
+
+        # Start with known subdomains that are likely web servers
+        targets = list(known_subdomains)[:50]  # Limit targets
+
+        async def fetch_and_extract(url: str):
+            async with semaphore:
+                if url in visited_urls:
+                    return
+                visited_urls.add(url)
+                try:
+                    timeout = aiohttp.ClientTimeout(total=10)
+                    async with aiohttp.ClientSession(timeout=timeout) as session:
+                        async with session.get(url, ssl=False) as resp:
+                            if resp.status == 200:
+                                content_type = resp.headers.get("Content-Type", "")
+                                if "html" in content_type or "javascript" in content_type:
+                                    text = await resp.text()
+                                    # Extract subdomains from content
+                                    pattern = r'([a-zA-Z0-9\-]+\.' + re.escape(self.domain) + r')'
+                                    matches = re.findall(pattern, text)
+                                    subdomains.update(m.lower() for m in matches)
+
+                                    # Find JS file URLs
+                                    if "html" in content_type:
+                                        js_pattern = r'src=["\']([^"\']*\.js[^"\']*)["\']'
+                                        js_matches = re.findall(js_pattern, text)
+                                        for js_url in js_matches:
+                                            if js_url.startswith("//"):
+                                                js_url = f"https:{js_url}"
+                                            elif js_url.startswith("/"):
+                                                js_url = f"{url.rstrip('/')}{js_url}"
+                                            elif not js_url.startswith("http"):
+                                                js_url = f"{url.rstrip('/')}/{js_url}"
+                                            js_urls.add(js_url)
+                except Exception:
+                    pass
+
+        # Phase 1: Fetch main pages
+        main_tasks = []
+        for target in targets:
+            for scheme in ["https", "http"]:
+                main_tasks.append(fetch_and_extract(f"{scheme}://{target}/"))
+        await asyncio.gather(*main_tasks, return_exceptions=True)
+
+        # Phase 2: Fetch JS files
+        js_tasks = [fetch_and_extract(js_url) for js_url in list(js_urls)[:100]]
+        if js_tasks:
+            await asyncio.gather(*js_tasks, return_exceptions=True)
+
+        return subdomains
+
+    async def spf_txt_mining(self) -> Set[str]:
+        """
+        SPF/DMARC/TXT Record Mining - parse TXT records for references
+        to other subdomains, mail servers, and services.
+        """
+        subdomains = set()
+        loop = asyncio.get_event_loop()
+
+        # Check various TXT-related records
+        records_to_check = [
+            (self.domain, "TXT"),
+            (self.domain, "MX"),
+            (self.domain, "NS"),
+            (self.domain, "SOA"),
+            (f"_dmarc.{self.domain}", "TXT"),
+            (f"_domainkey.{self.domain}", "TXT"),
+            (f"_mta-sts.{self.domain}", "TXT"),
+        ]
+
+        # Also check common service records
+        srv_records = [
+            "_sip._tcp", "_sip._udp", "_xmpp-server._tcp", "_xmpp-client._tcp",
+            "_jabber._tcp", "_imap._tcp", "_imaps._tcp", "_pop3._tcp", "_pop3s._tcp",
+            "_smtp._tcp", "_submission._tcp", "_caldav._tcp", "_carddav._tcp",
+            "_ldap._tcp", "_kerberos._tcp", "_kerberos._udp", "_http._tcp",
+            "_https._tcp", "_autodiscover._tcp", "_minecraft._tcp",
+        ]
+        for srv in srv_records:
+            records_to_check.append((f"{srv}.{self.domain}", "SRV"))
+
+        async def query_record(name: str, rdtype: str):
+            try:
+                answers = await loop.run_in_executor(
+                    None, lambda: self.resolver.resolve(name, rdtype)
+                )
+                for rdata in answers:
+                    rdata_str = str(rdata)
+                    # Extract any subdomain references
+                    pattern = r'([a-zA-Z0-9\-]+\.' + re.escape(self.domain) + r')'
+                    matches = re.findall(pattern, rdata_str)
+                    subdomains.update(m.lower() for m in matches)
+
+                    # For SPF records, extract include: and redirect= domains
+                    if "include:" in rdata_str:
+                        includes = re.findall(r'include:([^\s]+)', rdata_str)
+                        for inc in includes:
+                            if self.domain in inc:
+                                subdomains.add(inc.rstrip("."))
+
+                    # For MX/NS/SOA, extract hostnames
+                    if rdtype in ("MX", "NS", "SOA", "SRV"):
+                        hostnames = re.findall(r'([a-zA-Z0-9\-\.]+\.' + re.escape(self.domain) + r')', rdata_str)
+                        subdomains.update(h.rstrip(".").lower() for h in hostnames)
+            except Exception:
+                pass
+
+        tasks = [query_record(name, rdtype) for name, rdtype in records_to_check]
+        await asyncio.gather(*tasks, return_exceptions=True)
+        return subdomains
+
+    async def reverse_ip_lookup(self, known_subdomains: Set[str], concurrency: Optional[int] = None) -> Set[str]:
+        """
+        Reverse IP Lookup - find all domains hosted on the same IP addresses
+        as the target's known subdomains.
+        """
+        import aiohttp
+
+        if concurrency is None:
+            concurrency = 10
+
+        subdomains = set()
+        checked_ips = set()
+        semaphore = asyncio.Semaphore(concurrency)
+
+        # First resolve known subdomains to IPs
+        ips_to_check = set()
+        loop = asyncio.get_event_loop()
+
+        for sub in list(known_subdomains)[:30]:  # Limit to prevent abuse
+            try:
+                answers = await loop.run_in_executor(
+                    None, lambda s=sub: self.resolver.resolve(s, "A")
+                )
+                for rdata in answers:
+                    ip = str(rdata)
+                    if ip not in checked_ips:
+                        ips_to_check.add(ip)
+                        checked_ips.add(ip)
+            except Exception:
+                continue
+
+        async def reverse_lookup(ip: str):
+            async with semaphore:
+                try:
+                    # Use HackerTarget reverse IP API
+                    timeout = aiohttp.ClientTimeout(total=10)
+                    async with aiohttp.ClientSession(timeout=timeout) as session:
+                        url = f"https://api.hackertarget.com/reverseiplookup/?q={ip}"
+                        async with session.get(url) as resp:
+                            if resp.status == 200:
+                                text = await resp.text()
+                                if "error" not in text.lower():
+                                    for line in text.splitlines():
+                                        hostname = line.strip().lower()
+                                        if hostname and self.domain in hostname:
+                                            subdomains.add(hostname)
+                except Exception:
+                    pass
+
+        tasks = [reverse_lookup(ip) for ip in list(ips_to_check)[:20]]
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+        return subdomains

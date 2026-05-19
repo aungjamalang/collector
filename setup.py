@@ -2,8 +2,8 @@ from setuptools import setup, find_packages
 
 setup(
     name="subcollector",
-    version="1.0.0",
-    description="The Ultimate Subdomain Collector - Comprehensive subdomain enumeration tool",
+    version="2.0.0",
+    description="The Ultimate Subdomain Collector - 25+ sources with analysis & intelligence",
     author="SubCollector Team",
     packages=find_packages(),
     install_requires=[
