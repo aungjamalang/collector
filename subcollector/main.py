@@ -122,6 +122,23 @@ def parse_args():
     analysis.add_argument("--full-analysis", action="store_true",
                          help="Run all analysis modules")
 
+    # Pipeline (httpx + waybackurls)
+    pipeline_grp = parser.add_argument_group("Pipeline (httpx + waybackurls)")
+    pipeline_grp.add_argument("--pipeline", action="store_true",
+                             help="Run full pipeline: subdomains -> httpx -> waybackurls")
+    pipeline_grp.add_argument("--httpx", action="store_true",
+                             help="Run httpx-style live host probing on results")
+    pipeline_grp.add_argument("--httpx-ports", type=str, default=None,
+                             help="Custom ports for httpx (comma-separated, e.g. 80,443,8080)")
+    pipeline_grp.add_argument("--httpx-filter-codes", type=str, default=None,
+                             help="Only show these status codes (comma-separated)")
+    pipeline_grp.add_argument("--httpx-exclude-codes", type=str, default=None,
+                             help="Exclude these status codes (comma-separated)")
+    pipeline_grp.add_argument("--waybackurls", action="store_true",
+                             help="Extract historical URLs from Wayback Machine for alive hosts")
+    pipeline_grp.add_argument("--wayback-filter", type=str, default=None,
+                             help="Filter wayback by category (js,api,config,backup,sensitive,auth,params)")
+
     # Intelligence
     intel = parser.add_argument_group("Intelligence")
     intel.add_argument("--intelligence", action="store_true",
@@ -201,6 +218,30 @@ async def run_scan(args, config: Config):
     if not domains:
         console.print("[red]Error: No target specified. Use -d or -dL[/red]")
         sys.exit(1)
+
+    # ===== PIPELINE MODE: shortcut for subdomains -> httpx -> waybackurls =====
+    if args.pipeline:
+        from .pipeline import ReconPipeline
+        for domain in domains:
+            wayback_cats = None
+            if args.wayback_filter:
+                wayback_cats = [c.strip() for c in args.wayback_filter.split(",")]
+
+            pipeline = ReconPipeline(
+                domain=domain,
+                config=config,
+                output_dir=args.output,
+                use_active=args.active or args.all,
+                brute_force=args.brute_force or args.all,
+                wordlist=args.wordlist,
+                probe_concurrency=min(args.threads, 50),
+                probe_timeout=args.timeout,
+                wayback_categories=wayback_cats,
+                threads=args.threads,
+                silent=args.silent,
+            )
+            await pipeline.run()
+        return {}
 
     # Initialize workflow components
     db = ScanDatabase(args.db) if args.db else None
@@ -620,13 +661,144 @@ async def run_scan(args, config: Config):
                     console.print(f"  Unique IPs: {summary['infrastructure']['unique_ips']}")
                     console.print(f"  Countries: {', '.join(summary['infrastructure']['countries'][:5])}")
 
+        # ========== PHASE 5.5: HTTPX PROBE (standalone) ==========
+        httpx_results = None
+        saved_files = []  # Initialize here for httpx/wayback to append to
+        if args.httpx and not args.pipeline:
+            from .httpx_probe import HTTPXProbe
+            if not args.silent:
+                console.print(f"\n[bold green][+] HTTPX Live Check ({len(all_subdomains)} targets)[/bold green]")
+
+            # Parse custom ports
+            ports = None
+            if args.httpx_ports:
+                ports = [int(p.strip()) for p in args.httpx_ports.split(",")]
+
+            # Parse filter/exclude codes
+            filter_codes = None
+            if args.httpx_filter_codes:
+                filter_codes = [int(c.strip()) for c in args.httpx_filter_codes.split(",")]
+            exclude_codes = None
+            if args.httpx_exclude_codes:
+                exclude_codes = [int(c.strip()) for c in args.httpx_exclude_codes.split(",")]
+
+            prober = HTTPXProbe(
+                concurrency=min(args.threads, 50),
+                timeout=args.timeout,
+                ports=ports,
+                filter_codes=filter_codes,
+                exclude_codes=exclude_codes,
+                extract_title=True,
+                extract_tech=True,
+            )
+
+            with Progress(SpinnerColumn(), TextColumn("[progress.description]{task.description}"),
+                         BarColumn(), TextColumn("[progress.percentage]{task.percentage:>3.0f}%"),
+                         console=console, disable=args.silent) as progress:
+                task = progress.add_task("[cyan]HTTPX probing...", total=100)
+                httpx_results = await prober.probe_all(all_subdomains)
+                progress.update(task, completed=100)
+
+            alive_hosts = HTTPXProbe.filter_alive(httpx_results)
+            if not args.silent:
+                console.print(f"  [green]{len(alive_hosts)}/{len(all_subdomains)} alive[/green]")
+                # Show summary
+                summary = HTTPXProbe.summary(httpx_results)
+                if summary["top_technologies"]:
+                    console.print(f"  [dim]Top tech: {', '.join(list(summary['top_technologies'].keys())[:5])}[/dim]")
+
+                # Results table
+                if httpx_results[:25]:
+                    htable = Table(title="HTTPX Results", box=box.SIMPLE)
+                    htable.add_column("URL", style="cyan", max_width=50)
+                    htable.add_column("Status", justify="center", width=6)
+                    htable.add_column("Title", max_width=25)
+                    htable.add_column("Server", max_width=12)
+                    htable.add_column("Tech", max_width=18)
+                    htable.add_column("Time", justify="right", width=7)
+                    for p in httpx_results[:25]:
+                        sc = f"[green]{p.status_code}[/green]" if p.status_code < 400 else \
+                             f"[yellow]{p.status_code}[/yellow]" if p.status_code < 500 else \
+                             f"[red]{p.status_code}[/red]"
+                        htable.add_row(
+                            p.url[:50], sc,
+                            (p.title[:23] + "..") if len(p.title) > 25 else p.title or "-",
+                            p.server[:12] or "-",
+                            ", ".join(p.technologies[:2]) or "-",
+                            f"{p.response_time_ms:.0f}ms",
+                        )
+                    console.print(htable)
+
+            # Save httpx results
+            httpx_file = Path(args.output) / f"{domain}_httpx.txt"
+            with open(httpx_file, "w") as f:
+                for r in httpx_results:
+                    f.write(r.to_line() + "\n")
+            saved_files.append(str(httpx_file))
+
+            httpx_urls_file = Path(args.output) / f"{domain}_alive_urls.txt"
+            with open(httpx_urls_file, "w") as f:
+                for r in httpx_results:
+                    f.write(r.url + "\n")
+            saved_files.append(str(httpx_urls_file))
+
+        # ========== PHASE 5.6: WAYBACK URLS (standalone) ==========
+        if args.waybackurls and not args.pipeline:
+            from .waybackurls import WaybackURLs
+            if not args.silent:
+                console.print(f"\n[bold green][+] Wayback URL Extraction[/bold green]")
+
+            # Determine which hosts to scan (alive ones if httpx was run)
+            wayback_targets = all_subdomains
+            if httpx_results:
+                wayback_targets = HTTPXProbe.filter_alive(httpx_results)
+                if not args.silent:
+                    console.print(f"  [dim]Targeting {len(wayback_targets)} alive hosts[/dim]")
+
+            # Parse category filter
+            wayback_cats = None
+            if args.wayback_filter:
+                wayback_cats = [c.strip() for c in args.wayback_filter.split(",")]
+
+            wayback = WaybackURLs(
+                concurrency=20,
+                timeout=args.timeout,
+            )
+
+            with Progress(SpinnerColumn(), TextColumn("[progress.description]{task.description}"),
+                         BarColumn(), TextColumn("[progress.percentage]{task.percentage:>3.0f}%"),
+                         console=console, disable=args.silent) as progress:
+                task = progress.add_task("[cyan]Fetching wayback URLs...", total=100)
+                wayback_results = await wayback.fetch_urls(wayback_targets, filter_categories=wayback_cats)
+                progress.update(task, completed=100)
+
+            total_urls = sum(len(urls) for urls in wayback_results.values())
+            if not args.silent:
+                console.print(f"  [green]Extracted {total_urls} URLs from {len(wayback_results)} hosts[/green]")
+                # Show category summary
+                wb_summary = WaybackURLs.get_summary(wayback_results)
+                if wb_summary["categories"]:
+                    from collections import defaultdict
+                    cat_table = Table(title="Wayback URL Categories", box=box.SIMPLE)
+                    cat_table.add_column("Category", style="cyan")
+                    cat_table.add_column("Count", justify="right", style="green")
+                    for cat, count in wb_summary["categories"].items():
+                        cat_table.add_row(cat, str(count))
+                    console.print(cat_table)
+
+                if wb_summary["interesting_parameters"]:
+                    console.print(f"  [yellow]Interesting params: {', '.join(list(wb_summary['interesting_parameters'].keys())[:10])}[/yellow]")
+
+            # Save wayback results
+            wb_saved = wayback.save_urls(wayback_results, args.output, domain)
+            saved_files.extend(wb_saved.values())
+
         # ========== PHASE 6: OUTPUT ==========
         if not args.silent:
             console.print(f"\n[bold]{'=' * 60}[/bold]")
             console.print(f"[bold green]TOTAL UNIQUE SUBDOMAINS: {len(all_subdomains)}[/bold green]")
 
         output_handler = OutputHandler(domain, args.output)
-        saved_files = []
 
         if args.format == "txt" or args.format == "all":
             saved_files.append(output_handler.save_text(all_subdomains))
